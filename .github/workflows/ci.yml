@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # The suite is stdlib unittest on purpose: it must pass with nothing installed,
+      # the same way the tool itself runs with nothing installed.
+      - name: Run tests
+        run: python -m unittest discover -s tests -t . -v
+
+  lint:
+    name: lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v5
+      # ruff check only, deliberately not ruff format: the source is hand-aligned
+      # in columns and the formatter would flatten all of it.
+      - name: Ruff
+        run: uvx ruff@0.12.0 check --output-format=github .
+      - name: Mypy
+        run: uvx mypy@1.16.0 --strict wfwatch.py
+
+  build:
+    name: build and smoke-test the wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v5
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Install the wheel into a clean env and run it
+        run: |
+          uv venv /tmp/venv
+          uv pip install --python /tmp/venv/bin/python dist/*.whl
+          /tmp/venv/bin/wfwatch --version
+          /tmp/venv/bin/wfwatch --list --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 330" width="900" height="330" role="img" aria-label="wfwatch log view: interleaved subagent output with thinking, tool calls and results, each agent in its own colour">
+  <style>
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; }
+    .dim { fill: #6e7681 } .txt { fill: #c9d1d9 } .cyn { fill: #39c5cf } .mag { fill: #bc8cff }
+    .blu { fill: #58a6ff } .res { fill: #4b6a8f } .b { font-weight: 700 } .red { fill: #f85149 }
+  </style>
+  <defs><clipPath id="win"><rect width="900" height="330" rx="10"/></clipPath></defs>
+  <g clip-path="url(#win)">
+  <rect width="900" height="330" fill="#0d1117"/>
+  <rect width="900" height="30" fill="#161b22"/>
+  <circle cx="20" cy="15" r="5" fill="#f85149"/><circle cx="38" cy="15" r="5" fill="#d29922"/><circle cx="56" cy="15" r="5" fill="#3fb950"/>
+  <text class="m dim" x="450" y="19" text-anchor="middle">wfwatch</text>
+
+  <rect x="0" y="30" width="900" height="22" fill="#39c5cf"/>
+  <text class="m b" y="46" fill="#0d1117"><tspan x="12">sa-desk-phase-3</tspan><tspan x="180">5 agents</tspan><tspan x="280">4127 events</tspan><tspan x="400">showing: all agents</tspan></text>
+
+  <text class="m dim" y="74"><tspan x="12">20:04:38</tspan><tspan class="mag b" x="90">build:switcher</tspan><tspan x="256">~ thinking</tspan><tspan x="352">I should verify the exact signature of</tspan></text>
+  <text class="m dim" y="92"><tspan x="352">tx::with_workspace_read before writing the code.</tspan></text>
+
+  <text class="m" y="114"><tspan class="dim" x="12">20:04:39</tspan><tspan class="mag b" x="90">build:switcher</tspan><tspan class="cyn" x="256">&gt; Bash — Read tx signatures</tspan></text>
+  <text class="m cyn" y="132"><tspan x="352">sed -n '100,200p' src/services/tx.rs</tspan></text>
+
+  <text class="m" y="154"><tspan class="dim" x="12">20:04:39</tspan><tspan class="mag b" x="90">build:switcher</tspan><tspan class="res" x="256">result</tspan><tspan class="res" x="352">/// Run `f` inside one read-write transaction</tspan></text>
+  <text class="m res" y="172"><tspan x="352">… +48 more lines</tspan></text>
+
+  <text class="m" y="194"><tspan class="dim" x="12">20:04:41</tspan><tspan class="blu b" x="90">build:shell-dash</tspan><tspan class="txt b" x="256">● says</tspan><tspan class="txt b" x="352">Both files are written and compiling.</tspan></text>
+
+  <text class="m" y="216"><tspan class="dim" x="12">20:04:44</tspan><tspan class="cyn b" x="90">build:auth-adapt</tspan><tspan class="cyn" x="256">&gt; Bash — clippy</tspan></text>
+  <text class="m cyn" y="234"><tspan x="352">cargo clippy --all-targets -- -D warnings</tspan></text>
+
+  <text class="m" y="256"><tspan class="dim" x="12">20:04:52</tspan><tspan class="cyn b" x="90">build:auth-adapt</tspan><tspan class="red b" x="256">! error</tspan><tspan class="red b" x="352">error[E0308]: mismatched types</tspan></text>
+
+  <text class="m" y="278"><tspan class="dim" x="12">20:04:55</tspan><tspan class="mag b" x="90">build:switcher</tspan><tspan class="cyn" x="256">&gt; Edit src/ui/switcher.rs</tspan></text>
+
+  <rect x="0" y="308" width="900" height="22" fill="#39c5cf"/>
+  <text class="m" y="324" fill="#0d1117"><tspan x="12">FOLLOW</tspan><tspan x="90">| think:on results:on | j/k g/G f t r a / n  q back</tspan></text>
+</g>
+</svg>

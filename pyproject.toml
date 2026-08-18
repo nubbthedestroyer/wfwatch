@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wfwatch"
+version = "1.0.0"
+description = "A terminal UI for watching the subagents a Claude Code workflow spawns."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Michael Lucas" }]
+keywords = ["claude", "claude-code", "tui", "curses", "logs", "agents", "workflow"]
+dependencies = []
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console :: Curses",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Logging",
+    "Topic :: Terminals",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/nubbthedestroyer/wfwatch"
+Source = "https://github.com/nubbthedestroyer/wfwatch"
+Issues = "https://github.com/nubbthedestroyer/wfwatch/issues"
+Changelog = "https://github.com/nubbthedestroyer/wfwatch/blob/main/CHANGELOG.md"
+
+[project.scripts]
+wfwatch = "wfwatch:run"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["wfwatch.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["wfwatch.py", "tests/", "README.md", "LICENSE", "CHANGELOG.md"]
+
+# ── dev tooling ─────────────────────────────────────────────────────────────
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RET", "C4", "PTH", "RUF"]
+ignore = [
+    "E741",   # `l` reads fine for a line in this codebase
+    "RET505", # if/elif chains after return are clearer here
+    "SIM108", # ternaries are not always the readable choice
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+# not warn_unreachable: the no-curses branches are unreachable on any machine
+# that can run mypy, and they are exactly the branches that must stay.
+files = ["wfwatch.py", "tests"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

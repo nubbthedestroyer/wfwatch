@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 344" width="900" height="344" role="img" aria-label="wfwatch agent list: agents grouped by workflow phase with model, tokens, elapsed time and last activity">
+  <style>
+    .m { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; }
+    .dim { fill: #6e7681 } .txt { fill: #c9d1d9 } .grn { fill: #3fb950 } .cyn { fill: #39c5cf }
+    .yel { fill: #d29922 } .mag { fill: #bc8cff } .blu { fill: #58a6ff } .b { font-weight: 700 }
+  </style>
+  <defs><clipPath id="win"><rect width="900" height="344" rx="10"/></clipPath></defs>
+  <g clip-path="url(#win)">
+    <rect width="900" height="344" fill="#0d1117"/>
+    <rect width="900" height="30" fill="#161b22"/>
+    <circle cx="20" cy="15" r="5" fill="#f85149"/><circle cx="38" cy="15" r="5" fill="#d29922"/><circle cx="56" cy="15" r="5" fill="#3fb950"/>
+    <text class="m dim" x="450" y="19" text-anchor="middle">wfwatch</text>
+
+    <rect x="0" y="30" width="900" height="22" fill="#39c5cf"/>
+    <text class="m b" y="46" fill="#0d1117"><tspan x="12">sa-desk-phase-3</tspan><tspan x="180">wf_b78f74c3-9ee</tspan><tspan x="350">9 agents</tspan><tspan x="450">running</tspan></text>
+
+    <text class="m dim" y="74"><tspan x="12">Agent</tspan><tspan x="250">Model</tspan><tspan x="360">Tokens</tspan><tspan x="450">Time</tspan><tspan x="530">last activity</tspan></text>
+    <rect x="12" y="80" width="876" height="1" fill="#21262d"/>
+
+    <text class="m txt b" y="98"><tspan x="12">all agents</tspan><tspan class="dim" x="530">merged, interleaved</tspan></text>
+    <text class="m yel b" y="120"><tspan x="12">Build</tspan></text>
+
+    <text class="m grn" y="142"><tspan x="12">build:session-store</tspan><tspan x="228">✓</tspan><tspan x="250">opus-5</tspan><tspan x="360">200.8k</tspan><tspan x="450">15m 39s</tspan><tspan x="530">✓ Done. 16 tests pass…</tspan></text>
+    <text class="m grn" y="164"><tspan x="12">build:email-services</tspan><tspan x="228">✓</tspan><tspan x="250">opus-5</tspan><tspan x="360">254.4k</tspan><tspan x="450">18m 18s</tspan><tspan x="530">✓ Files written, clippy…</tspan></text>
+    <text class="m cyn" y="186"><tspan x="12">build:auth-adapters</tspan><tspan x="228">▸</tspan><tspan x="250">opus-5</tspan><tspan x="360">314.9k</tspan><tspan x="450">25m 09s</tspan><tspan x="530">&gt; Bash cargo clippy…</tspan></text>
+    <text class="m mag" y="208"><tspan x="12">build:switcher</tspan><tspan x="228">▸</tspan><tspan x="250">opus-5</tspan><tspan x="360">299.7k</tspan><tspan x="450">25m 09s</tspan><tspan x="530">&gt; Read src/ui/switcher.rs</tspan></text>
+    <text class="m blu" y="230"><tspan x="12">build:shell-dashboard</tspan><tspan x="228">▸</tspan><tspan x="250">opus-5</tspan><tspan x="360">251.4k</tspan><tspan x="450">25m 09s</tspan><tspan x="530">&gt; Bash for i in $(seq…</tspan></text>
+
+    <text class="m yel b" y="256"><tspan x="12">Verify</tspan></text>
+    <text class="m dim" y="278"><tspan x="12">verify:auth</tspan><tspan x="228">·</tspan><tspan x="250">opus-5</tspan><tspan x="530">queued</tspan></text>
+    <text class="m dim" y="300"><tspan x="12">verify:session</tspan><tspan x="228">·</tspan><tspan x="250">opus-5</tspan><tspan x="530">queued</tspan></text>
+
+    <rect x="0" y="322" width="900" height="22" fill="#39c5cf"/>
+    <text class="m" y="338" fill="#0d1117"><tspan x="12">↑↓ select   enter watch   r refresh   q back to workflows</tspan></text>
+  </g>
+</svg>

@@ -1,0 +1,38 @@
+name: Bug report
+description: Something rendered wrong, crashed, or would not start
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `wfwatch` reads undocumented Claude Code internals, so a Claude Code update can
+        move things underneath it. What you saw on screen matters more than a diagnosis.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Paste the traceback, or describe what the screen showed.
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: wfwatch version
+      description: "`wfwatch --version`"
+    validations: { required: true }
+  - type: input
+    id: env
+    attributes:
+      label: OS, terminal and Python version
+      placeholder: "macOS 15.5, iTerm2, Python 3.13.1"
+    validations: { required: true }
+  - type: textarea
+    id: listing
+    attributes:
+      label: Output of `wfwatch --list --all`
+      description: Redact project names if you need to — the shape is what matters.
+      render: text

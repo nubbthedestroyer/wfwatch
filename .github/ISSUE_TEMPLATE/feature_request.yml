@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest something wfwatch should do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you write: `wfwatch` is one file, standard library only, and never writes
+        to your Claude Code data. Suggestions that need a dependency or a second file are
+        very unlikely to land — but say so anyway, there may be a smaller version of it.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to see that you cannot see today?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would it look like on screen?
