@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""wfwatch — pick a Claude Code workflow and watch its subagents in readable form.
+
+No dependencies; stdlib curses only.
+
+  wfwatch                 picker for the project matching $PWD, then live view
+  wfwatch --all           picker across every project under ~/.claude/projects
+  wfwatch --print [DIR]   no TUI: format the merged stream to stdout and follow
+  wfwatch DIR             skip the picker, watch that workflow directory
+
+Keys in the live view:
+  q / esc  back to picker      j k ↑ ↓   scroll        PgUp PgDn  page
+  g / G    top / bottom        f         follow on/off
+  t        thinking on/off     r         tool results on/off
+  a        cycle agent filter  w         wrap width tight/full
+"""
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import os
+import sys
+import textwrap
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PROJECTS = Path.home() / ".claude" / "projects"
+POLL = 0.4          # seconds between file polls
+RESULT_LINES = 8    # tool_result lines shown before truncation
+ACTIVE_SECS = 120   # an agent touched more recently than this counts as running
+
+# ── colour pairs ────────────────────────────────────────────────────────────
+C_DIM, C_TEXT, C_TOOL, C_RESULT, C_ERR, C_HEAD, C_BAR, C_OK = range(1, 9)
+AGENT_COLORS = [curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
+                curses.COLOR_MAGENTA, curses.COLOR_BLUE, curses.COLOR_RED]
+AGENT_PAIR_BASE = 20
+
+
+def init_colors() -> None:
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(C_DIM, curses.COLOR_WHITE, -1)
+    curses.init_pair(C_TEXT, curses.COLOR_WHITE, -1)
+    curses.init_pair(C_TOOL, curses.COLOR_CYAN, -1)
+    curses.init_pair(C_RESULT, curses.COLOR_BLUE, -1)
+    curses.init_pair(C_ERR, curses.COLOR_RED, -1)
+    curses.init_pair(C_HEAD, curses.COLOR_YELLOW, -1)
+    curses.init_pair(C_BAR, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    curses.init_pair(C_OK, curses.COLOR_GREEN, -1)
+    for i, col in enumerate(AGENT_COLORS):
+        curses.init_pair(AGENT_PAIR_BASE + i, col, -1)
+
+
+def put(win, y: int, x: int, text: str, attr: int = 0) -> None:
+    """Write one line, clipped to the window; never raises at the last cell."""
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    room = w - x - 1 if y == h - 1 else w - x   # last row: leave the corner alone
+    if room <= 0:
+        return
+    try:
+        win.addnstr(y, x, text, room, attr)
+    except curses.error:
+        pass
+
+
+def agent_attr(agent_id: str) -> int:
+    idx = sum(ord(c) for c in agent_id) % len(AGENT_COLORS)
+    return curses.color_pair(AGENT_PAIR_BASE + idx) | curses.A_BOLD
+
+
+# ── workflow run state (labels, phases, per-agent status) ───────────────────
+# Written by the workflow runner to <session>/workflows/<wf_id>.json and updated
+# live. It is the only place the agent LABELS ("build:switcher") exist — the
+# per-agent jsonl logs know nothing but the hex agentId.
+@dataclass
+class RunState:
+    name: str = ""
+    status: str = ""
+    phases: list[str] = field(default_factory=list)
+    agents: list[dict] = field(default_factory=list)          # in workflow order
+    by_id: dict[str, dict] = field(default_factory=dict)      # short id -> entry
+
+    def label(self, short_id: str) -> str:
+        e = self.by_id.get(short_id)
+        return e.get("label", "") if e else ""
+
+
+_state_cache: dict[Path, tuple[float, RunState]] = {}
+
+
+def state_path(wf_dir: Path) -> Path:
+    # …/<session>/subagents/workflows/<wf_id>  ->  …/<session>/workflows/<wf_id>.json
+    return wf_dir.parents[2] / "workflows" / f"{wf_dir.name}.json"
+
+
+def load_run_state(wf_dir: Path) -> RunState:
+    f = state_path(wf_dir)
+    try:
+        mtime = f.stat().st_mtime
+    except OSError:
+        return RunState()
+    hit = _state_cache.get(wf_dir)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    try:
+        raw = json.loads(f.read_text())
+    except Exception:
+        return RunState()
+    st = RunState(name=raw.get("workflowName") or "", status=raw.get("status") or "")
+    for e in raw.get("workflowProgress") or []:
+        if e.get("type") == "workflow_phase":
+            st.phases.append(e.get("title") or "")
+        elif e.get("type") == "workflow_agent":
+            st.agents.append(e)
+            aid = e.get("agentId") or ""
+            if aid:
+                st.by_id[aid[:8]] = e
+    _state_cache[wf_dir] = (mtime, st)
+    return st
+
+
+STATE_GLYPH = {"done": "✓", "progress": "▸", "queued": "·", "error": "✗",
+               "failed": "✗", "skipped": "-"}
+
+
+def fmt_tokens(n: int | None) -> str:
+    if not n:
+        return ""
+    return f"{n / 1000:.1f}k" if n < 1_000_000 else f"{n / 1_000_000:.2f}M"
+
+
+def fmt_dur(ms: int | None) -> str:
+    if not ms:
+        return ""
+    sec = int(ms / 1000)
+    return f"{sec // 60}m {sec % 60:02d}s" if sec >= 60 else f"{sec}s"
+
+
+# ── discovery ───────────────────────────────────────────────────────────────
+@dataclass
+class Workflow:
+    path: Path
+    project: str
+    agents: int
+    mtime: float
+    running: int
+    wf_name: str = ""
+    wf_status: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+
+def project_name(log: Path, fallback: str) -> str:
+    """Real project directory name, read from the `cwd` field of the first event."""
+    try:
+        with log.open("r", errors="replace") as fh:
+            for _ in range(3):
+                line = fh.readline()
+                if not line:
+                    break
+                cwd = (json.loads(line) or {}).get("cwd")
+                if cwd:
+                    return Path(cwd).name
+    except Exception:
+        pass
+    return fallback
+
+
+def scan_workflows(all_projects: bool) -> list[Workflow]:
+    roots: list[Path] = []
+    if all_projects:
+        roots = sorted(p for p in PROJECTS.glob("*") if p.is_dir())
+    else:
+        slug = str(Path.cwd()).replace("/", "-")
+        here = PROJECTS / slug
+        roots = [here] if here.is_dir() else sorted(p for p in PROJECTS.glob("*") if p.is_dir())
+
+    now = time.time()
+    out: list[Workflow] = []
+    for root in roots:
+        for wf in root.glob("*/subagents/workflows/*"):
+            if not wf.is_dir():
+                continue
+            logs = sorted(wf.glob("agent-*.jsonl"))
+            if not logs:
+                continue
+            mtimes = [f.stat().st_mtime for f in logs]
+            newest = max(logs, key=lambda f: f.stat().st_mtime)
+            st = load_run_state(wf)
+            out.append(Workflow(
+                path=wf,
+                project=project_name(newest, root.name.strip("-").split("-")[-1]),
+                agents=len(logs),
+                mtime=max(mtimes),
+                running=sum(1 for m in mtimes if now - m < ACTIVE_SECS),
+                wf_name=st.name,
+                wf_status=st.status,
+            ))
+    out.sort(key=lambda w: w.mtime, reverse=True)
+    return out
+
+
+def ago(ts: float) -> str:
+    d = max(0, int(time.time() - ts))
+    if d < 60:
+        return f"{d}s ago"
+    if d < 3600:
+        return f"{d // 60}m ago"
+    if d < 86400:
+        return f"{d // 3600}h ago"
+    return f"{d // 86400}d ago"
+
+
+# ── event formatting ────────────────────────────────────────────────────────
+@dataclass
+class Event:
+    ts: str
+    agent: str
+    kind: str                       # thinking | text | tool | result | user | error | meta
+    head: str
+    body: list[str] = field(default_factory=list)
+
+
+def _clip(s: str, n: int) -> str:
+    s = " ".join(str(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def tool_summary(name: str, inp: dict) -> tuple[str, list[str]]:
+    if name == "Bash":
+        desc = inp.get("description") or ""
+        cmd = str(inp.get("command", "")).rstrip().splitlines()
+        return (f"Bash — {desc}" if desc else "Bash", cmd[:6] + (["…"] if len(cmd) > 6 else []))
+    if name in ("Read", "Write", "Edit", "NotebookEdit"):
+        path = inp.get("file_path", "")
+        extra = ""
+        if name == "Read" and (inp.get("offset") or inp.get("limit")):
+            extra = f"  (offset {inp.get('offset', 0)}, limit {inp.get('limit', '-')})"
+        body: list[str] = []
+        if name == "Edit":
+            old = str(inp.get("old_string", "")).splitlines()[:2]
+            new = str(inp.get("new_string", "")).splitlines()[:2]
+            body = [f"- {l}" for l in old] + [f"+ {l}" for l in new]
+        if name == "Write":
+            n = len(str(inp.get("content", "")).splitlines())
+            body = [f"{n} lines"]
+        return (f"{name} {path}{extra}", body)
+    if name in ("Grep", "Glob"):
+        return (f"{name} {inp.get('pattern', '')}  {inp.get('path', '')}".rstrip(), [])
+    return (name, [_clip(json.dumps(inp), 400)])
+
+
+def parse_line(raw: str) -> list[Event]:
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return []
+    typ = obj.get("type")
+    agent = (obj.get("agentId") or "?")[:8]
+    ts = (obj.get("timestamp") or "")[11:19]
+    msg = obj.get("message") or {}
+    content = msg.get("content")
+    events: list[Event] = []
+
+    if typ == "attachment":
+        return []
+
+    if obj.get("isApiErrorMessage"):
+        events.append(Event(ts, agent, "error", _clip(json.dumps(content), 300)))
+        return events
+
+    if isinstance(content, str):
+        text = content.strip()
+        if text:
+            events.append(Event(ts, agent, "user", "prompt", text.splitlines()))
+        return events
+
+    if not isinstance(content, list):
+        return []
+
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        bt = block.get("type")
+        if bt == "thinking":
+            body = block.get("thinking", "").strip().splitlines()
+            events.append(Event(ts, agent, "thinking", "thinking", body))
+        elif bt == "text":
+            body = block.get("text", "").strip().splitlines()
+            if any(l.strip() for l in body):
+                events.append(Event(ts, agent, "text", "says", body))
+        elif bt == "tool_use":
+            head, body = tool_summary(block.get("name", "?"), block.get("input") or {})
+            events.append(Event(ts, agent, "tool", head, body))
+        elif bt == "tool_result":
+            c = block.get("content")
+            if isinstance(c, list):
+                c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+            lines = str(c or "").rstrip().splitlines()
+            err = bool(block.get("is_error"))
+            shown = lines[:RESULT_LINES]
+            if len(lines) > RESULT_LINES:
+                shown.append(f"… +{len(lines) - RESULT_LINES} more lines")
+            events.append(Event(ts, agent, "error" if err else "result",
+                                "error" if err else "result", shown))
+    return events
+
+
+KIND_MARK = {
+    "thinking": ("~ ", C_DIM, curses.A_DIM),
+    "text": ("● ", C_TEXT, curses.A_BOLD),
+    "tool": ("> ", C_TOOL, 0),
+    "result": ("  ", C_RESULT, curses.A_DIM),
+    "error": ("! ", C_ERR, curses.A_BOLD),
+    "user": ("< ", C_HEAD, 0),
+}
+
+
+def render(ev: Event, width: int, names: dict[str, str] | None = None,
+           namew: int = 8) -> list[tuple[str, int]]:
+    """Event -> list of (text, curses attr) display lines."""
+    mark, pair, extra = KIND_MARK.get(ev.kind, ("  ", C_TEXT, 0))
+    attr = curses.color_pair(pair) | extra
+    head_attr = agent_attr(ev.agent) if ev.kind in ("text", "tool", "thinking") else attr
+    who = (names or {}).get(ev.agent) or ev.agent
+    out: list[tuple[str, int]] = []
+    out.append((_clip(f"{ev.ts} {who:<{namew}} {mark}{ev.head}", width), head_attr))
+    indent = " " * (9 + namew + 3)
+    body_w = max(20, width - len(indent))
+    for line in ev.body:
+        line = line.rstrip()
+        if not line:
+            out.append(("", attr))
+            continue
+        for piece in textwrap.wrap(line, body_w, subsequent_indent="  ",
+                                   drop_whitespace=False, replace_whitespace=False) or [""]:
+            out.append((indent + piece, attr))
+    return out
+
+
+# ── tailing ─────────────────────────────────────────────────────────────────
+class Tailer:
+    def __init__(self, wf_dir: Path):
+        self.dir = wf_dir
+        self.offsets: dict[Path, int] = {}
+        self.partial: dict[Path, str] = {}
+
+    def poll(self) -> list[Event]:
+        batch: list[tuple[str, Event]] = []
+        for f in sorted(self.dir.glob("agent-*.jsonl")):
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            off = self.offsets.get(f, 0)
+            if size < off:               # truncated/rotated
+                off = 0
+                self.partial[f] = ""
+            if size == off:
+                continue
+            with f.open("r", errors="replace") as fh:
+                fh.seek(off)
+                data = fh.read()
+                self.offsets[f] = fh.tell()
+            data = self.partial.get(f, "") + data
+            lines = data.split("\n")
+            self.partial[f] = lines.pop()
+            for raw in lines:
+                if raw.strip():
+                    for ev in parse_line(raw):
+                        batch.append((ev.ts, ev))
+        batch.sort(key=lambda p: p[0])
+        return [ev for _, ev in batch]
+
+    def agents(self) -> list[str]:
+        return sorted(f.name[len("agent-"):-len(".jsonl")][:8]
+                      for f in self.dir.glob("agent-*.jsonl"))
+
+
+# ── picker screen ───────────────────────────────────────────────────────────
+def picker(stdscr, all_projects: bool) -> Path | None:
+    sel = 0
+    last_scan = 0.0
+    wfs: list[Workflow] = []
+    stdscr.nodelay(True)
+    while True:
+        if time.time() - last_scan > 2:
+            wfs = scan_workflows(all_projects)
+            last_scan = time.time()
+            sel = min(sel, max(0, len(wfs) - 1))
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        title = " workflows " + ("(all projects)" if all_projects else "(this project)")
+        put(stdscr, 0, 0, title.ljust(w), curses.color_pair(C_BAR))
+        if not wfs:
+            put(stdscr, 2, 2, "no workflow logs found — press A for all projects, q to quit")
+        for i, wf in enumerate(wfs[: h - 3]):
+            y = i + 2
+            state = wf.wf_status or ("running" if wf.running else "idle")
+            if wf.running and wf.wf_status in ("", "running", "in_progress"):
+                state = f"{wf.running} running"
+            line = (f"{(wf.wf_name or wf.name):<24} {wf.agents:>2} agents  {state:<12} "
+                    f"{ago(wf.mtime):<9} {wf.project}")
+            attr = curses.A_REVERSE if i == sel else (
+                curses.color_pair(C_OK) if wf.running else curses.color_pair(C_DIM))
+            put(stdscr, y, 1, line.ljust(w - 2), attr)
+        put(stdscr, h - 1, 0,
+            " ↑↓ select   enter watch   A all projects   r refresh   q quit".ljust(w),
+            curses.color_pair(C_BAR))
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            time.sleep(0.1)
+            continue
+        if ch in (ord("q"), 27):
+            return None
+        if ch in (curses.KEY_DOWN, ord("j")) and wfs:
+            sel = min(sel + 1, len(wfs) - 1)
+        elif ch in (curses.KEY_UP, ord("k")) and wfs:
+            sel = max(sel - 1, 0)
+        elif ch in (ord("A"),):
+            all_projects = not all_projects
+            last_scan = 0
+        elif ch in (ord("r"),):
+            last_scan = 0
+        elif ch in (curses.KEY_ENTER, 10, 13) and wfs:
+            return wfs[sel].path
+
+
+# ── agent picker screen ─────────────────────────────────────────────────────
+@dataclass
+class AgentRow:
+    agent_id: str
+    short: str
+    mtime: float
+    size: int
+    last: str          # one-line summary of the most recent event
+
+
+def last_event_summary(log: Path) -> str:
+    """Cheap 'what is it doing' line, from the tail of the log.
+
+    Prefers the most recent tool call or spoken text — 'result' on its own
+    says nothing about what the agent is up to.
+    """
+    try:
+        size = log.stat().st_size
+        with log.open("rb") as fh:
+            fh.seek(max(0, size - 32768))
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    fallback = ""
+    for raw in reversed(chunk.split("\n")):
+        if not raw.strip():
+            continue
+        for ev in reversed(parse_line(raw)):
+            mark = KIND_MARK.get(ev.kind, ("  ",))[0]
+            head = ev.head
+            if ev.kind in ("result", "error", "thinking", "user") and ev.body:
+                head = f"{head}: {ev.body[0].strip()}" if ev.kind != "thinking" else ev.body[0].strip()
+            line = f"{mark}{head}"
+            if ev.kind in ("tool", "text"):
+                return line
+            fallback = fallback or line
+    return fallback
+
+
+def agent_rows(wf_dir: Path) -> list[AgentRow]:
+    rows: list[AgentRow] = []
+    for f in sorted(wf_dir.glob("agent-*.jsonl")):
+        agent_id = f.name[len("agent-"):-len(".jsonl")]
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        rows.append(AgentRow(agent_id, agent_id[:8], st.st_mtime, st.st_size,
+                             last_event_summary(f)))
+    return rows
+
+
+BACK = object()   # distinct from None, which means "all agents"
+
+
+def agent_picker(stdscr, wf_dir: Path):
+    """Return BACK, None (watch every agent), or an 8-char agent id.
+
+    Rows follow the workflow's own order and phase grouping, named with the
+    labels the workflow script gave them ("build:switcher"). Agents with a log
+    but no run-state entry are listed under "other" so nothing is hidden.
+    """
+    sel = 0
+    last_scan = 0.0
+    entries: list[tuple[str, object]] = []      # ("all"|"phase"|"agent", payload)
+    stdscr.nodelay(True)
+
+    def rebuild():
+        state = load_run_state(wf_dir)
+        by_short = {r.short: r for r in agent_rows(wf_dir)}
+        items: list[tuple[str, object]] = [("all", None)]
+        seen: set[str] = set()
+        phase = None
+        for e in state.agents:
+            short = (e.get("agentId") or "")[:8]
+            if short not in by_short:
+                continue
+            if e.get("phaseTitle") and e["phaseTitle"] != phase:
+                phase = e["phaseTitle"]
+                items.append(("phase", phase))
+            seen.add(short)
+            items.append(("agent", (e, by_short[short])))
+        rest = [r for sh, r in sorted(by_short.items()) if sh not in seen]
+        if rest:
+            if seen:
+                items.append(("phase", "other"))
+            for r in sorted(rest, key=lambda r: r.mtime, reverse=True):
+                items.append(("agent", ({}, r)))
+        return state, items
+
+    def step(idx: int, delta: int) -> int:
+        n = len(entries)
+        idx += delta
+        while 0 <= idx < n and entries[idx][0] == "phase":
+            idx += delta
+        return idx if 0 <= idx < n else sel
+
+    while True:
+        if time.time() - last_scan > 3:
+            state, entries = rebuild()
+            last_scan = time.time()
+            if sel >= len(entries) or (entries and entries[sel][0] == "phase"):
+                sel = min(sel, len(entries) - 1)
+        now = time.time()
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        n_agents = sum(1 for k, _ in entries if k == "agent")
+        title = state.name or wf_dir.name
+        head = f" {title}   {wf_dir.name}   {n_agents} agents"
+        if state.status:
+            head += f"   {state.status}"
+        put(stdscr, 0, 0, head.ljust(w), curses.color_pair(C_BAR))
+        put(stdscr, 1, 1, f"{'Agent':<26}{'':3}{'Model':<9}{'Tokens':>8}  {'Time':>8}  last activity",
+            curses.color_pair(C_DIM) | curses.A_UNDERLINE)
+
+        for i, (kind, payload) in enumerate(entries[: h - 3]):
+            y = i + 2
+            if kind == "all":
+                line = f"{'all agents':<26}{'':3}{'':9}{'':8}  {'':8}  merged, interleaved"
+                attr = curses.color_pair(C_TEXT) | curses.A_BOLD
+            elif kind == "phase":
+                line = f"{payload}"
+                attr = curses.color_pair(C_HEAD) | curses.A_BOLD
+            else:
+                e, r = payload                       # type: ignore[misc]
+                live = now - r.mtime < ACTIVE_SECS
+                st_name = e.get("state") or ("progress" if live else "")
+                glyph = STATE_GLYPH.get(st_name, " ")
+                name = e.get("label") or r.short
+                model = (e.get("model") or "").replace("claude-", "")
+                # the run state's own view of the agent beats re-deriving one
+                # from the log tail, and is what the Claude UI shows
+                if e.get("state") == "done" and e.get("resultPreview"):
+                    last = "✓ " + e["resultPreview"].strip().splitlines()[0]
+                elif e.get("lastToolName"):
+                    last = f"> {e['lastToolName']} {e.get('lastToolSummary', '')}"
+                else:
+                    last = r.last
+                dur = e.get("durationMs")
+                if not dur and e.get("startedAt"):
+                    dur = int(now * 1000 - e["startedAt"])
+                line = (f"{_clip(name, 26):<26}{glyph:<3}{model:<9}"
+                        f"{fmt_tokens(e.get('tokens')):>8}  {fmt_dur(dur):>8}  "
+                        f"{_clip(last, max(10, w - 62))}")
+                if st_name == "done":
+                    attr = curses.color_pair(C_OK)
+                elif st_name in ("error", "failed"):
+                    attr = curses.color_pair(C_ERR)
+                elif live:
+                    attr = agent_attr(r.short)
+                else:
+                    attr = curses.color_pair(C_DIM)
+            if i == sel:
+                attr = curses.A_REVERSE
+            put(stdscr, y, 1, line.ljust(w - 2), attr)
+
+        put(stdscr, h - 1, 0,
+            " ↑↓ select   enter watch   r refresh   q back to workflows ".ljust(w),
+            curses.color_pair(C_BAR))
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            time.sleep(0.1)
+            continue
+        if ch in (ord("q"), 27, curses.KEY_LEFT):
+            return BACK
+        if ch in (curses.KEY_DOWN, ord("j")):
+            sel = step(sel, 1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            sel = step(sel, -1)
+        elif ch == ord("r"):
+            last_scan = 0
+        elif ch in (curses.KEY_ENTER, 10, 13, curses.KEY_RIGHT) and entries:
+            kind, payload = entries[sel]
+            if kind == "all":
+                return None
+            if kind == "agent":
+                return payload[1].short        # type: ignore[index]
+
+
+# ── watch screen ────────────────────────────────────────────────────────────
+def watch(stdscr, wf_dir: Path, agent_filter: str | None = None) -> None:
+    tail = Tailer(wf_dir)
+    run = load_run_state(wf_dir)
+    names = {sh: e.get("label", "") for sh, e in run.by_id.items() if e.get("label")}
+    namew = min(24, max([8] + [len(v) for v in names.values()]))
+    events: list[Event] = []
+    follow = True
+    show_thinking = True
+    show_results = True
+    tight = True
+    top = 0
+    stdscr.nodelay(True)
+    last_poll = 0.0
+    lines: list[tuple[str, int]] = []
+    dirty = True
+    last_size = (0, 0)
+
+    def visible(ev: Event) -> bool:
+        if agent_filter and ev.agent != agent_filter:
+            return False
+        if not show_thinking and ev.kind == "thinking":
+            return False
+        if not show_results and ev.kind == "result":
+            return False
+        return True
+
+    while True:
+        h, w = stdscr.getmaxyx()
+        if (h, w) != last_size:          # re-wrap, and stay pinned to the bottom
+            last_size = (h, w)
+            dirty = True
+        width = min(w - 1, 110) if tight else w - 1
+
+        if time.time() - last_poll > POLL:
+            new = tail.poll()
+            last_poll = time.time()
+            if new:
+                events.extend(new)
+                dirty = True
+
+        if dirty:
+            lines = []
+            for ev in events:
+                if visible(ev):
+                    lines.extend(render(ev, width, names, namew))
+            dirty = False
+            if follow:
+                top = max(0, len(lines) - (h - 2))
+
+        top = max(0, min(top, max(0, len(lines) - 1)))
+        stdscr.erase()
+        agents = tail.agents()
+        shown = names.get(agent_filter, agent_filter) if agent_filter else "all agents"
+        head = (f" {run.name or wf_dir.name}   {len(agents)} agents   "
+                f"{len(events)} events   showing: {shown} ")
+        put(stdscr, 0, 0, head.ljust(w), curses.color_pair(C_BAR))
+        for row, (text, attr) in enumerate(lines[top: top + h - 2]):
+            put(stdscr, row + 1, 0, text, attr)
+        status = (f" {'FOLLOW' if follow else 'paused'} "
+                  f"| think:{'on' if show_thinking else 'off'} "
+                  f"results:{'on' if show_results else 'off'} "
+                  f"| j/k g/G f t r a  q back ")
+        put(stdscr, h - 1, 0, status.ljust(w), curses.color_pair(C_BAR))
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            time.sleep(0.05)
+            continue
+        page = max(1, h - 4)
+        if ch in (ord("q"), 27):
+            return
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            top += 1; follow = False
+        elif ch in (curses.KEY_UP, ord("k")):
+            top -= 1; follow = False
+        elif ch in (curses.KEY_NPAGE, ord(" ")):
+            top += page; follow = False
+        elif ch == curses.KEY_PPAGE:
+            top -= page; follow = False
+        elif ch == ord("g"):
+            top = 0; follow = False
+        elif ch == ord("G"):
+            follow = True; dirty = True
+        elif ch == ord("f"):
+            follow = not follow; dirty = follow
+        elif ch == ord("t"):
+            show_thinking = not show_thinking; dirty = True
+        elif ch == ord("r"):
+            show_results = not show_results; dirty = True
+        elif ch == ord("w"):
+            tight = not tight; dirty = True
+        elif ch == ord("a"):
+            ordered = [sh for sh in (e.get("agentId", "")[:8] for e in run.agents) if sh in agents]
+            ordered += [a for a in agents if a not in ordered]
+            opts: list[str | None] = [None] + ordered
+            cur = opts.index(agent_filter) if agent_filter in opts else 0
+            agent_filter = opts[(cur + 1) % len(opts)]
+            dirty = True
+
+
+def tui(stdscr, start_dir: Path | None, all_projects: bool) -> None:
+    curses.curs_set(0)
+    init_colors()
+    while True:
+        if start_dir:
+            wf = start_dir
+        else:
+            wf = picker(stdscr, all_projects)
+            if wf is None:
+                return
+        while True:                      # agent picker for this workflow
+            who = agent_picker(stdscr, wf)
+            if who is BACK:
+                break
+            watch(stdscr, wf, who)
+        if start_dir:                    # launched straight at a workflow: q quits
+            return
+
+
+# ── plain printing mode ─────────────────────────────────────────────────────
+ANSI = {"thinking": "\033[2;37m", "text": "\033[1m", "tool": "\033[36m",
+        "result": "\033[2;34m", "error": "\033[1;31m", "user": "\033[33m"}
+
+
+def print_mode(wf_dir: Path) -> None:
+    tail = Tailer(wf_dir)
+    run = load_run_state(wf_dir)
+    names = {sh: e.get("label", "") for sh, e in run.by_id.items() if e.get("label")}
+    namew = min(24, max([8] + [len(v) for v in names.values()]))
+    mark = {k: v[0] for k, v in KIND_MARK.items()}
+    try:
+        while True:
+            for ev in tail.poll():
+                col = ANSI.get(ev.kind, "")
+                who = names.get(ev.agent, ev.agent)
+                print(f"{col}{ev.ts} {who:<{namew}} {mark.get(ev.kind, '')}{ev.head}\033[0m")
+                pad = " " * (9 + namew + 3)
+                for line in ev.body:
+                    print(f"{col}{pad}{line}\033[0m")
+            sys.stdout.flush()
+            time.sleep(POLL)
+    except KeyboardInterrupt:
+        pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Watch Claude Code workflow subagents.")
+    ap.add_argument("dir", nargs="?", help="workflow directory (skips the picker)")
+    ap.add_argument("--all", action="store_true", help="list workflows from every project")
+    ap.add_argument("--print", dest="plain", action="store_true",
+                    help="no TUI: format and follow to stdout")
+    ap.add_argument("--list", action="store_true", help="list workflows and exit")
+    args = ap.parse_args()
+
+    start = Path(args.dir).expanduser().resolve() if args.dir else None
+    if start and not start.is_dir():
+        sys.exit(f"not a directory: {start}")
+
+    if args.list:
+        for wf in scan_workflows(args.all):
+            print(f"{(wf.wf_name or wf.name):<26} {wf.name:<18} {wf.agents:>2} agents  "
+                  f"{wf.wf_status or ('running' if wf.running else 'idle'):<11} "
+                  f"{ago(wf.mtime):<9} {wf.project}")
+        return
+
+    if args.plain:
+        if not start:
+            wfs = scan_workflows(args.all)
+            if not wfs:
+                sys.exit("no workflows found")
+            start = wfs[0].path
+            print(f"# watching {start}", file=sys.stderr)
+        print_mode(start)
+        return
+
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(tui, start, args.all)
+
+
+if __name__ == "__main__":
+    main()
